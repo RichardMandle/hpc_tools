@@ -2,14 +2,19 @@ import argparse
 import re
 import shutil
 from pathlib import Path
+from collections import Counter, defaultdict
 from datetime import datetime
+from math import isclose
 
 '''
-Update a RESP/Antechamber/Acpype-derived *_GMX.itp file with sigma/epsilon values and/or torsional parameters from
-GAFF-LCFF according to Boyd & Wilson, PCCP 2015.
+Last updated - 20/12/2026
 
-ref 1 10.1039/C7CP07496D
-ref 2 10.1039/C5CP03702F
+Update a RESP/Antechamber/Acpype-derived *_GMX.itp file with sigma/epsilon values and/or torsional parameters from
+GAFF-LCFF according to Boyd & Wilson, PCCP 2015; see ref1 and ref2.
+
+
+Includes additional data for alkyl silanes from Dong et al; see table S3 in ESI of ref3.
+In ref3, values are Vn/2 in kcal / mol for the central torsion bond, with IDIVF=9, phase=0, n=3
 
 This script supports:
  - Updating [ atomtypes ] LJ parameters
@@ -23,9 +28,17 @@ Usage:
 By default, both sections are updated, backup is created, and updated lines printed.
 Use -a/--atoms to update only atomtypes; -d/--dihedrals for only dihedrals;
 --backoff to disable backup; -q/--quiet to suppress printing updates.
+
+References:
+
+Cite these papers if used. ref1, ref2 = GAFF-LCFF paramters. ref3 = alkylsilane parameters.
+
+ref1: 10.1039/C7CP07496D
+ref2: 10.1039/C5CP03702F
+ref3: 10.1039/D1CP01169C
 '''
 
-# atom parmeters
+# atom parmeters - LJ sigma in nm, epsilon in kJ / mol
 ATOMTYPE_PARAMS = {
     'o':  (0.295992, 0.478608),
     'ca': (0.339967, 0.289824),
@@ -46,98 +59,156 @@ DIHEDRAL_PARAMS = {
 # note, dihedral entries are duplicated in reverse order to catch reverse matches like ('ca','ca','c','os') vs ('os', 'c', 'ca','ca')....
 # for newer torsions we probably need some smarter logic. But for now, this is OK
 
+# Silane paramters from Dong et al
+SILANE_V = {("ci", "si"): 0.705, ("c3", "ci"): 1.156}
+
+# accept both orientations of each propper torsion, e.g. A1-A2-A3-A4 == A4-A3-A2-A1.
 for key, coeffs in list(DIHEDRAL_PARAMS.items()):
     rev = key[::-1]
     if rev not in DIHEDRAL_PARAMS:
         DIHEDRAL_PARAMS[rev] = coeffs
 
-# small functions
+def matches(tokens, target):
+    return len(tokens) == len(target) and all(
+        isclose(float(s), v, rel_tol=1e-7, abs_tol=5e-7) for s, v in zip(tokens, target)
+    )
+def silane_paths(records, types):
+    """Expected explicit 1-4 paths around the two supported central bonds."""
+    adj = defaultdict(set)
+    for _, section, t in records:
+        if section == "bonds":
+            i, j = map(int, t[:2])
+            adj[i].add(j)
+            adj[j].add(i)
 
-def build_atomtype_regex():
-    pat = r'(?:' + '|'.join(re.escape(n) for n in ATOMTYPE_PARAMS) + r')\b'
-    return re.compile(rf'^\s*(?P<name>{pat})\b')
+    silicon = {i for i, t in types.items() if t == "si"}
+    carbon = {i for i, t in types.items() if t == "ci"}
+    if not silicon or any(len(adj[s]) != 4 or not adj[s] <= carbon for s in silicon):
+        raise ValueError(
+            "-si needs a pretyped tetraalkylsilane (si with four ci neighbours). Use log2gaff.sh -si first."
+        )
+    if carbon != set().union(*(adj[s] for s in silicon)):
+        raise ValueError("Unexpected ci outside the Si first shell")
+    for i in carbon:
+        near = Counter(types[j] for j in adj[i])
+        if len(adj[i]) != 4 or near["si"] != 1 or near["hc"] < 2 or near["hc"] + near["c3"] != 3:
+            raise ValueError(f"Unsupported alkylsilane environment at ci atom {i}")
+    paths = {}
+    for i in carbon:
+        for j in adj[i]:
+            pair = tuple(sorted((types[i], types[j])))
+            if pair not in SILANE_V:
+                continue
+            if len(adj[j]) != 4 or (
+                types[j] == "c3" and any(types[k] not in ("hc", "c3") for k in adj[j] - {i})
+            ):
+                raise ValueError(f"Unsupported alkylsilane environment at {i}-{j}")
+            for a in adj[i] - {j}:
+                for d in adj[j] - {i}:
+                    quartet = (a, i, j, d)
+                    if a == d:
+                        raise ValueError("Cyclic alkylsilane junction is outside this parameter set")
+                    paths[min(quartet, quartet[::-1])] = 4.184 * SILANE_V[pair] / 9
+    return paths
 
-# map atom index -> atom type from [ atoms ] block
+
+def apply(text, atoms=True, dihedrals=True, silane=False):
+    """Return the revised topology and a report of differences from the input."""
+    lines = text.splitlines(keepends=True)
+    records = list(rows(text))
+    if sum(b == "moleculetype" for _, b, _ in records) > 1:
+        raise ValueError("Use a single molecule per file.")
+    types = {int(t[0]): t[1] for _, b, t in records if b == "atoms"}
+    if dihedrals and not types:
+        raise ValueError("No explicit [ atoms ] found. Supply the molecular .itp or an inline .top.")
+    if atoms and not any(b == "atomtypes" for _, b, _ in records):
+        raise ValueError("No inline [ atomtypes ] found.")
+    diffs, counts = [], Counter()
+    if silane and not dihedrals:
+        raise ValueError("-si requires dihedral processing. Remove -a or use -d -si.")
+    si_paths = silane_paths(records, types) if silane else {}
+    handled = set()
+    for n, block, t in records:
+        if atoms and block == "atomtypes" and t[0] in ATOMTYPE_PARAMS:
+            if len(t) < 6 or t[-3] != "A":
+                raise ValueError(f"Unexpected [ atomtypes ] line {n + 1}")
+            lj = ATOMTYPE_PARAMS[t[0]]
+            counts["types"] += 1
+            if not matches(t[-2:], lj):
+                diffs.append(
+                    f"{t[0]} active sigma/epsilon {' '.join(t[-2:])} -> {lj[0]:.6f} {lj[1]:.6f}"
+                )
+                # Edit the last two *active* columns, even with an ACPYPE comment.
+                code, sep, comment = lines[n].rstrip("\r\n").partition(";")
+                sigma, eps = list(re.finditer(r"\S+", code))[-2:]
+                code = (
+                    code[: sigma.start()]
+                    + f"{lj[0]:.6f}"
+                    + code[sigma.end() : eps.start()]
+                    + f"{lj[1]:.6f}"
+                    + code[eps.end() :]
+                )
+                lines[n] = code + sep + comment + "\n"
+        if not dihedrals or block != "dihedrals" or len(t) < 5 or t[4] not in ("1", "3", "9"):
+            continue  # keep function 2/4 impropers and unrelated rows
+        ids = tuple(map(int, t[:4]))
+        key = min(ids, ids[::-1])
+        sequence = tuple(types[i] for i in ids)
+        coeff = DIHEDRAL_PARAMS.get(sequence)
+        if coeff is None and key not in si_paths:
+            continue
+        if (t[4] == "3" and len(t) != 11) or (t[4] != "3" and len(t) != 8):
+            raise ValueError(f"Expected one explicit, single-state proper on line {n + 1}")
+        if key in handled:
+            lines[n] = ""
+            counts["extra terms"] += 1
+            diffs.append(f"{ids} extra term removed from replaced proper")
+            continue
+        handled.add(key)
+        if key in si_paths:
+            counts["silane paths"] += 1
+            k = si_paths[key]
+            # ACPYPE prints k to five decimal places.
+            if (
+                t[4] == "9"
+                and float(t[5]) == 0
+                and isclose(float(t[6]), k, abs_tol=5.01e-6)
+                and float(t[7]) == 3
+            ):
+                continue
+            fields = ["9", "0.0", f"{k:.9f}", "3"]
+            label = "Dong S3"
+        else:
+            counts["propers"] += 1
+            if t[4] == "3" and matches(t[5:], coeff):
+                continue
+            fields = ["3"] + [f"{v:.6f}" for v in coeff]
+            label = "LC-FF RB"
+        diffs.append(f"{ids} {'-'.join(sequence)} -> {label}")
+        _, sep, comment = lines[n].rstrip("\r\n").partition(";")
+        lines[n] = "    ".join(t[:4] + fields) + ("   " + sep + comment if sep else "") + "\n"
+    missing = set(si_paths) - handled
+    if missing:
+        raise ValueError(
+            f"Missing {len(missing)} proper paths, including {min(missing)}. Rebuild with log2gaff.sh -si."
+        )
+    return "".join(lines), diffs, dict(counts)
+
+
+def update_atomtypes(lines):
+    return apply("".join(lines), dihedrals=False)[0].splitlines(keepends=True)
+
+
+def update_dihedrals(lines, quiet=False, silane=False):
+    text, diffs, _ = apply("".join(lines), atoms=False, silane=silane)
+    if not quiet:
+        for diff in diffs:
+            print(diff)
+    return text.splitlines(keepends=True)
+
 
 def parse_atomtypes(lines):
-    atom_map = {}
-    in_block = False
-    for L in lines:
-        low = L.strip().lower()
-        if low.startswith('['):
-            in_block = '[ atoms ]' in low
-            continue
-        if in_block:
-            if not L.strip():  # empty line ends block
-                break
-            if L.strip().startswith(';'):  # skip comments
-                continue
-            cols = L.split()
-            atom_map[int(cols[0])] = cols[1]
-    return atom_map
-
-# update LJ sigma/epsilon in [ atomtypes ]
-def update_atomtypes(lines):
-    rex = build_atomtype_regex()
-    out = []
-    in_block = False
-    for L in lines:
-        low = L.strip().lower()
-        if low.startswith('['):
-            in_block = '[ atomtypes ]' in low
-            out.append(L)
-            continue
-        if in_block and L.strip() and not L.strip().startswith(';'):
-            m = rex.match(L)
-            if m:
-                name = m.group('name')
-                sigma, eps = ATOMTYPE_PARAMS[name]
-                parts = L.split()
-                parts[-2] = f"{sigma:.6f}"
-                parts[-1] = f"{eps:.6f}"
-                out.append('    ' + '   '.join(parts) + '\n')
-                continue
-        out.append(L)
-    return out
-
-# update dihedral lines in [ dihedrals ] using atom_map
-
-def update_dihedrals(lines, quiet=False):
-    atom_map = parse_atomtypes(lines)
-    out = []
-    in_block = False
-    for L in lines:
-        low = L.strip().lower()
-        if low.startswith('['):
-            in_block = '[ dihedrals ]' in low
-            out.append(L)
-            continue
-        if in_block and L.strip() and not L.strip().startswith(';'):
-            # split code and comment
-            if ';' in L:
-                code, comment = L.split(';', 1)
-                comment = ';' + comment.rstrip('\n')
-            else:
-                code = L.rstrip('\n')
-                comment = ''
-            tokens = code.strip().split()
-            if len(tokens) >= 4 and tokens[0].isdigit():
-                i, j, k, l = map(int, tokens[:4])
-                atypes = (atom_map.get(i), atom_map.get(j), atom_map.get(k), atom_map.get(l))
-                if None not in atypes and atypes in DIHEDRAL_PARAMS:
-                    old_line = L.rstrip('\n')
-                    coeffs = DIHEDRAL_PARAMS[atypes]
-                    new_tokens = [str(i), str(j), str(k), str(l), '3'] + [f"{c:.6f}" for c in coeffs]
-                    new_code = '    ' + '     '.join(new_tokens)
-                    new_line = new_code + ('     ' + comment if comment else '') + '\n'
-                    if not quiet:
-                        print(f"Updating dihedral at {i},{j},{k},{l} -> {atypes}:")
-                        print("  Before:", old_line)
-                        print("  After: ", new_line.rstrip())
-                    out.append(new_line)
-                    continue
-        out.append(L)
-    return out
+    return {int(t[0]): t[1] for _, section, t in rows("".join(lines)) if section == "atoms"}
 
 # insert comment under ACPYPE header
 
@@ -149,36 +220,67 @@ def insert_header_comment(lines):
             break
     return lines
 
-# main loop
-
 def main():
-    p = argparse.ArgumentParser(description='Patch GROMACS .itp with GAFF-LCFF params')
-    p.add_argument('infile', help='input .itp')
-    p.add_argument('outfile', nargs='?', help='output .itp (defaults to infile)')
-    grp = p.add_argument_group('options')
-    grp.add_argument('-a', '--atoms', action='store_true', help='only atomtypes')
-    grp.add_argument('-d', '--dihedrals', action='store_true', help='only dihedrals')
-    p.add_argument('--backoff', action='store_true', help='no backup')
-    p.add_argument('-q', '--quiet', action='store_true', help='suppress prints')
-    args = p.parse_args()
+    parser = argparse.ArgumentParser(description="Patch or audit one GAFF-LCFF GROMACS topology")
+    parser.add_argument("infile", type=Path, help="Single molecular ACPYPE topology")
+    parser.add_argument(
+        "outfile", type=Path, nargs="?", help="New file (default: update input with backup)"
+    )
+    parser.add_argument(
+        "--audit", action="store_true", help="Read only. Exit 1 if matching terms differ."
+    )
+    parser.add_argument(
+        "--backoff", action="store_true", help="Disable the .bak copy for an in-place change"
+    )
+    parser.add_argument("-q", "--quiet", action="store_true")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("-a", "--atoms", action="store_true", help="Only patch atom-type LJ values")
+    group.add_argument("-d", "--dihedrals", action="store_true", help="Only patch proper torsions")
+    parser.add_argument(
+        "-si",
+        "--silane",
+        action="store_true",
+        help="Include Dong alkylsilane torsions on a pretyped si/ci topology",
+    )
+    a = parser.parse_args()
+    if a.audit and a.outfile:
+        parser.error("--audit only accepts an input file")
+    try:
+        original = a.infile.read_text()
+        result, diffs, counts = apply(
+            original, atoms=not a.dihedrals, dihedrals=not a.atoms, silane=a.silane
+        )
+        if not a.quiet:
+            for diff in diffs:
+                print(diff)
+        print("Matched", counts, "| differences", len(diffs))
+        if a.audit:
+            if not counts:
+                parser.error("No matching terms found in the requested sections.")
+            return int(bool(diffs))
+        if original != result and "Updated by gaff_lcff.py" not in original:
+            result = "".join(insert_header_comment(result.splitlines(keepends=True)))
+        out = a.outfile or a.infile
+        if out.resolve() == a.infile.resolve():
+            if original == result:
+                return 0
+            if not a.backoff:
+                backup = Path(str(out) + ".bak")
+                index = 1
+                while backup.exists():
+                    backup = Path(f"{out}.bak.{index}")
+                    index += 1
+                if not a.quiet:
+                    print("Backup", backup)
+                shutil.copy2(out, backup)
+            out.write_text(result)
+        else:
+            with out.open("x") as fp:
+                fp.write(result)
+        return 0
+    except (OSError, ValueError, KeyError, IndexError) as error:
+        parser.error(str(error))
 
-    infile = Path(args.infile)
-    outfile = Path(args.outfile) if args.outfile else infile
-    if not args.backoff and infile.exists():
-        bak = infile.with_suffix(infile.suffix + '.bak')
-        shutil.copy(infile, bak)
-        print(f"Backup created: {bak}")
-
-    lines = infile.read_text().splitlines(keepends=True)
-    lines = insert_header_comment(lines)
-    do_atoms = args.atoms or not args.dihedrals
-    do_dihedrals = args.dihedrals or not args.atoms
-    if do_atoms:
-        lines = update_atomtypes(lines)
-    if do_dihedrals:
-        lines = update_dihedrals(lines, quiet=args.quiet)
-    outfile.write_text(''.join(lines))
-    print(f"Wrote patched file to {outfile}: atoms={do_atoms}, dihedrals={do_dihedrals}, backup={'off' if args.backoff else 'on'}")
 
 if __name__ == '__main__':
     main()
