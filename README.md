@@ -6,33 +6,6 @@ simple plotter (s plot) for various datafiles used on HPC (*.csv, *.dat, *.xvg).
 
 <img width="1167" height="867" alt="image" src="https://github.com/user-attachments/assets/c85c8a59-4403-4b3b-9b50-507a201f8a16" />
 
-## lcmd.py
-Python script for analysis of molecular dynamics trajectories of liquid crystalline phases / materials. Computes the P1 (```-p1```), P2 (```-p2```), and P4 (```-p4```) order paramters. Can compute spontaneous polarisation (```-ps```). Requires mdtraj (P2, P4) and gromacs (P1, Ps) to be installed. Replaces the older OP.py/P1.py/Ps.py - same logic, just wrapped into one tool.
-
-# Gromacs Workflow Tools
-## setup.sh
-A bash script for simulation setup and scheduling equilibration (4 steps; 1000, 100, 10 and 1 kj E tolerence), NVE equilibration, NVT equilibration, (optional) electric field poling, production MD simulation. It expects you to have generated your initial configuration using acpype (https://github.com/alanwilter/acpype) and will use the *_GMX.gro file as the initial configuration, the *_GMX.top file as the basis of the topoloy file, and the *_GMX.itp file as the force field. The script _will submit jobs to the SLURM queue_ unless you pass the ```-s``` flag. <br><br>
-
-A few optional arguments:<br>
-        ```-n```: number of mols to insert into initigal configuration<br>
-        ```-b```: initial box size (too small and they won't all fit)<br>
-        ```-t```: number of tries when filling box<br>
-        ```-k```: production MD run temperature (in K)<br>
-        ```-v```: flag for GROMACS version; normally will just load the "default" on your HPC via "module load"<br>
-        ```-e```: flag to enable field-based simulation - if enabled will apply a big electric field to "pole" the simulation between the NVT equilibration and production MD simulation (i.e. polar order)<br>
-        ```-s```: flag to only prepare simulation but not submit jobs - if called, will just write inputs.<br>
-        
-Example:<br>
-First, put the output of acpype in your current directory. Then:<br>
-```bash $HOME/gromacs_sh_files/setup.sh -n 2000 -b 20 -t 50 -e -k 400```<br>
-This sets up a simulation of 2000 molecules in an initial box of 20 nm^3 with up to 50 tries. An electric field is applied (-e). The temperature to be used is 400k. 
-
-Notes:<br>
-You can edit the .mdp files for additional control over the simulations. By default, we are using anisotropic pressure coupling with a V-rescale thermostat. We offload as much of the computation to L40 GPUs as possible. 
-
-## t_sweep_setup.sh
-Takes a equilibrated .gro file and builds identical production MD simulations with different temperatures in a range given by -tmax and -tmin and -tstep.
-
 # DFT / Electronic Structure Tools
 ### ORCA
 ## smi2xyz.py
